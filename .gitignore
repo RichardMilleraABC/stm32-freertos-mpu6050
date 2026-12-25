@@ -1,0 +1,17 @@
+# Keil MDK build outputs
+Objects/
+Listings/
+*.o
+*.crf
+*.d
+*.axf
+*.hex
+*.bin
+*.map
+*.lst
+*.lnp
+*.dep
+*.htm
+
+# Keil user-specific GUI settings
+*.uvguix.*

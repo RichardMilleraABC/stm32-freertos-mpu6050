@@ -13,6 +13,11 @@ typedef enum {
 
 
 void KeyInit(void);
-uint8_t Key_IsPressed(uint8_t key);
+uint8_t Key_Scan(void);
+void vKeyTask(void *pvParameters);
+
+/* 调试用：被采纳的按键事件总数（vStackMonitorTask 打印） */
+extern volatile uint32_t g_keyEventCount;
+
 
 #endif

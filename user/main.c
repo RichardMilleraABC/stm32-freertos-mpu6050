@@ -18,6 +18,7 @@ QueueHandle_t xTempQueue;
 static TaskHandle_t hLedTask     = NULL;
 static TaskHandle_t hMpuTask     = NULL;
 static TaskHandle_t hUiTask      = NULL;
+static TaskHandle_t hKeyTask     = NULL;
 static TaskHandle_t hMonitorTask = NULL;
 
 /* 角度显示模式（枚举定义与 extern 声明在 OLED.h，UI_Render 也要读它） */
@@ -46,6 +47,7 @@ static void vLedTask(void *pvParameters)
 static void vUITask(void *p)
 {
     uint8_t key;
+    uint8_t angleReady = 0;          /* 收到过至少一帧姿态后置 1，标志 latestAngle 有效 */
     Angle latestAngle = {0};
     int32_t integerPart;
     float latestTemperature = 0.0f;
@@ -60,47 +62,53 @@ static void vUITask(void *p)
         /* 等待按键，最多等待200ms（超时返回也会去刷新显示数据） */
         if (xQueueReceive(xKeyQueue, &key, pdMS_TO_TICKS(200)) == pdTRUE)
         {
-            if (Key_IsPressed(key))
+            if (g_uiState == UI_HOME && key == KEY_BACK)
             {
-                if (g_uiState == UI_HOME && key == KEY_BACK)
+                /* 主界面按 BACK：在 绝对/相对 角度模式之间切换 */
+                if (g_angleMode == ANGLE_MODE_ABSOLUTE)
                 {
-                    /* 主界面按 BACK：在 绝对/相对 角度模式之间切换 */
-                    if (g_angleMode == ANGLE_MODE_ABSOLUTE)
+                    /*
+                     * 真实模式切换到相对模式：以"最近收到的一帧"作为零点。
+                     * 不能用 xQueuePeek：队列长度 1，循环末尾的 xQueueReceive 已经把
+                     * 唯一一项取走了，MPU 任务下一次 overwrite 之前队列都是空的，
+                     * 那时按 BACK 会随机误报 Sensor not ready。
+                     * 直接用本任务手里最新的 latestAngle + angleReady 标志即可。
+                     */
+                    if (angleReady)
                     {
-                        /* 真实模式切换到相对模式：以当前姿态作为零点 */
-                        if (xQueuePeek(xAngleQueue, &latestAngle, 0) == pdTRUE)
-                        {
-                            g_pitchZero = latestAngle.Pitch;
-                            g_rollZero  = latestAngle.Roll;
-                            g_angleMode = ANGLE_MODE_RELATIVE;
-                            UI_Render(g_uiState);   // 刷新主界面第 4 行的模式文字
-                        }
-                        else
-                        {
-                            /* 传感器还没出第一帧（上电校准期间）：不切换，给提示。
-                               必须再刷一次屏，否则文字只写进显存、永远显示不出来 */
-                            UI_Render(g_uiState);
-                            OLED_ShowString(4, 1, "Sensor not ready");
-                            OLED_Refresh();
-                        }
+                        g_pitchZero = latestAngle.Pitch;
+                        g_rollZero  = latestAngle.Roll;
+                        g_angleMode = ANGLE_MODE_RELATIVE;
+                        UI_Render(g_uiState);   /* 刷新主界面第 4 行的模式文字 */
                     }
                     else
                     {
-                        /* 相对模式切换回真实模式 */
-                        g_angleMode = ANGLE_MODE_ABSOLUTE;
+                        /* 传感器还没出第一帧（上电校准期间）：不切换，给提示。
+                           必须再刷一次屏，否则文字只写进显存、永远显示不出来 */
                         UI_Render(g_uiState);
+                        OLED_ShowString(4, 1, "Sensor not ready");
+                        OLED_Refresh();
                     }
                 }
                 else
                 {
-                    UI_HandleKey(&g_uiState, key);
+                    /* 相对模式切换回真实模式 */
+                    g_angleMode = ANGLE_MODE_ABSOLUTE;
+                    UI_Render(g_uiState);
                 }
             }
+            else
+            {
+                UI_HandleKey(&g_uiState, key);
+            }
         }
+
 
         /* 接收最新姿态数据，不等待 */
         if (xQueueReceive(xAngleQueue, &latestAngle, 0) == pdTRUE)
         {
+            angleReady = 1;      /* 从这一帧起 latestAngle 可当零点用 */
+
             if (g_uiState == UI_ATTITUDE)
             {
                 float pitchDisplay;
@@ -150,8 +158,6 @@ static void vUITask(void *p)
             {
                 /*
                  * 先四舍五入到 0.1℃，再拆成「符号 + 整数 + 小数」分别显示。
-                 * 原来只把整数部分交给 OLED_ShowSignedNum，-1℃<T<0℃ 时整数部分是 0，
-                 * 会被判成非负，-0.5℃ 会显示成 +0.5℃。
                  */
                 float t = latestTemperature;
                 int32_t temp10 = (int32_t)(t >= 0.0f ? t * 10.0f + 0.5f : t * 10.0f - 0.5f);
@@ -220,11 +226,13 @@ static void vStackMonitorTask(void *pvParameters)
     {
         vTaskDelay(pdMS_TO_TICKS(5000));
 
-        safe_printf("[stack] led=%u mpu=%u ui=%u mon=%u (words)\r\n",
+        safe_printf("[stack] led=%u mpu=%u ui=%u key=%u mon=%u (words) evts=%lu\r\n",
                     (unsigned)uxTaskGetStackHighWaterMark(hLedTask),
                     (unsigned)uxTaskGetStackHighWaterMark(hMpuTask),
                     (unsigned)uxTaskGetStackHighWaterMark(hUiTask),
-                    (unsigned)uxTaskGetStackHighWaterMark(hMonitorTask));
+                    (unsigned)uxTaskGetStackHighWaterMark(hKeyTask),
+                    (unsigned)uxTaskGetStackHighWaterMark(hMonitorTask),
+                    (unsigned long)g_keyEventCount);
     }
 }
 #endif
@@ -240,7 +248,7 @@ int main(void)
     serial_init();
     MPU6050_Init();
 
-    printf("[boot] Freertos_test opt-v2.1 (final)\r\n");
+    printf("[boot] Freertos_test opt-v2.3 (final)\r\n");
     printf("MPU6050 ID = 0x%02X\r\n", MPU6050_GetID());
 
     /* 创建通信对象：按键队列 FIFO；角度/温度队列长度 1，配合 xQueueOverwrite 使用 */
@@ -259,9 +267,15 @@ int main(void)
 
     KeyInit();
 
+    /*
+     * 按键采样任务优先级给 4（最高）：Key_Scan 要求每 5ms 采一次，如果被
+     * OLED 刷屏这类长活（ui 优先级 3，忙等约 40ms）挡住，采样间隔就乱了、
+     * 8 位窗口的 40ms 去抖时间也会走样。它每轮只跑几微秒，不会挤到别人。
+     */
     if (xTaskCreate(vLedTask, "led", 128, NULL, 2, &hLedTask) != pdPASS ||
         xTaskCreate(vMPU6050Task, "mpu", 256, NULL, 2, &hMpuTask) != pdPASS ||
-        xTaskCreate(vUITask, "ui", 256, NULL, 3, &hUiTask) != pdPASS)
+        xTaskCreate(vUITask, "ui", 256, NULL, 3, &hUiTask) != pdPASS ||
+        xTaskCreate(vKeyTask, "key", 128, NULL, 4, &hKeyTask) != pdPASS)
     {
         printf("Task create failed!\r\n");
         while (1);
